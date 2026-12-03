@@ -9,7 +9,7 @@
 
 ## Abstract
 
-This SEP extends `CreateTaskResult` (defined by [SEP-2663](https://modelcontextprotocol.io/seps/2663-tasks-extension)) with an optional `eventSource` field that associates a task with an event stream from the [MCP Events](https://github.com/modelcontextprotocol/experimental-ext-triggers-events/blob/pja/design-sketch/docs/design-sketch-proposal.md) primitive. A client that receives a `CreateTaskResult` containing `eventSource` subscribes to the named event using the provided input parameters, receiving intermediate results routed to the model while the task executes in the background. The server terminates the event stream when the task reaches a terminal status.
+This SEP extends the `Task` type (defined by [SEP-2663](https://modelcontextprotocol.io/seps/2663-tasks-extension)) with an optional `eventSource` field that associates a task with an event stream from the [MCP Events](https://github.com/modelcontextprotocol/experimental-ext-triggers-events/blob/pja/design-sketch/docs/design-sketch-proposal.md) primitive. A client that receives a `CreateTaskResult` containing `eventSource` subscribes to the named event using the provided input parameters, receiving intermediate results routed to the model while the task executes in the background. Because the field is on `Task`, non-terminal task states returned by `tasks/get` and `notifications/tasks` may also carry it, allowing clients to discover or recover the subscription after task creation. The server terminates the event stream when the task reaches a terminal status.
 
 ## Motivation
 
@@ -29,12 +29,12 @@ The existing mechanisms in the Tasks extension cannot serve this purpose: `statu
 
 ## Specification
 
-### Extension to `CreateTaskResult`
+### Extension to `Task`
 
-`CreateTaskResult` (as defined by [SEP-2663](https://modelcontextprotocol.io/seps/2663-tasks-extension): `type CreateTaskResult = Result & Task`) gains an optional `eventSource` field:
+The `Task` type defined by [SEP-2663](https://modelcontextprotocol.io/seps/2663-tasks-extension) gains an optional `eventSource` field:
 
 ```typescript
-interface CreateTaskResult extends Result, Task {
+interface Task {
   // ... existing Task fields (taskId, status, ttlMs, pollIntervalMs, etc.)
 
   /**
@@ -68,7 +68,11 @@ interface TaskEventSource {
 }
 ```
 
-**Example Response:**
+Every task shape in SEP-2663 is built on `Task`: `CreateTaskResult` is `Result & Task`, and the `DetailedTask` variants used by `tasks/get` and `notifications/tasks` all extend `Task`. So `eventSource` can appear on task creation, on polling responses, and on status notifications. [Server Requirements](#server-requirements) limits it to non-terminal statuses, because the event stream has ended by the time a task reaches a terminal status.
+
+Returning `eventSource` after creation lets a client that did not act on `CreateTaskResult` find the event source later. For example, a client might resume polling a persisted task ID after a restart, or only gain Events support partway through a task's lifetime.
+
+**Example Response (`CreateTaskResult`):**
 
 ```json
 {
@@ -93,9 +97,34 @@ interface TaskEventSource {
 }
 ```
 
+**Example Response (`tasks/get`):**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": {
+    "resultType": "complete",
+    "taskId": "786512e2-9e0d-44bd-8f29-789f320fe840",
+    "status": "working",
+    "createdAt": "2026-05-27T10:30:00Z",
+    "lastUpdatedAt": "2026-05-27T10:32:00Z",
+    "ttlMs": 3600000,
+    "pollIntervalMs": 15000,
+    "eventSource": {
+      "name": "ci.stage_results",
+      "input": {
+        "taskId": "786512e2-9e0d-44bd-8f29-789f320fe840"
+      },
+      "initialCursor": "evt-cursor-0"
+    }
+  }
+}
+```
+
 ### Server Requirements
 
-Servers **MUST NOT** include `eventSource` in `CreateTaskResult` unless the server and client have declared the Events capability. When a server includes `eventSource`:
+Servers **MUST NOT** include `eventSource` in `CreateTaskResult`, `tasks/get` responses, or `notifications/tasks` notifications unless the server and client have declared the Events capability. When a server includes `eventSource`:
 
 1. The named event type **MUST** be resolvable via `events/list`.
 2. The provided `input` **MUST** be valid according to the event type's `inputSchema`.
@@ -103,6 +132,13 @@ Servers **MUST NOT** include `eventSource` in `CreateTaskResult` unless the serv
 4. If the event type supports replay, the server **SHOULD** populate `initialCursor` with a cursor marking the stream position at task creation, so that a client subscribing with it does not miss events emitted before its subscription is established. The server **MUST** omit `initialCursor` for event types that do not support replay.
 
 Servers **MAY** include `eventSource` on some task instances and omit it on others for the same tool, based on expected duration, arguments, or resource availability.
+
+Servers **MUST NOT** include `eventSource` on a task in a terminal status (`completed`, `failed`, or `cancelled`).
+
+For `tasks/get` responses and `notifications/tasks` notifications:
+
+1. If the server included `eventSource` in `CreateTaskResult`, the server **SHOULD** include it in responses for the task while the task is non-terminal.
+2. Every `eventSource` the server returns for a given task **MUST** have the same `name`, `input`, and `initialCursor` as every other `eventSource` it returns for that task, including the one in `CreateTaskResult`. `initialCursor` always marks the stream position at task creation, not the position at the time of the `tasks/get` request. A client that subscribes with it replays the task's full event history, subject to the event type's retention policy.
 
 ### Client Requirements
 
@@ -112,6 +148,11 @@ When a client receives a `CreateTaskResult` with `eventSource` defined:
 2. If the client does not support Events or subscription fails, the client **MUST** continue polling via `tasks/get`.
 3. The client **SHOULD** deliver received events to the model. The delivery mechanism is implementation-defined.
 4. The client **MUST NOT** treat the event stream as a substitute for task status observation. Clients **MUST** continue observing task status via `tasks/get` or `notifications/tasks`.
+
+When a client receives a `tasks/get` response or `notifications/tasks` notification with `eventSource` defined:
+
+1. If the client has no active subscription to the event source, it **MAY** subscribe as described above. If the client has a cursor from a previous subscription to this event source, it **SHOULD** subscribe with that cursor instead of `initialCursor`, so that events it has already delivered are not replayed.
+2. If the client already has an active subscription to the event source, it **SHOULD NOT** subscribe again.
 
 The event stream and the task polling lifecycle are independent. A client may observe task completion via `tasks/get` before, after, or concurrently with receiving a stream termination signal.
 
@@ -253,10 +294,10 @@ sequenceDiagram
     Note over C: Client ignores eventSource (no Events support)
 
     C->>S: tasks/get {taskId: "ci-002"}
-    S->>C: WorkingTask {status: "working"}
+    S->>C: WorkingTask {status: "working", eventSource: {...}}
 
     C->>S: tasks/get {taskId: "ci-002"}
-    S->>C: WorkingTask {status: "working"}
+    S->>C: WorkingTask {status: "working", eventSource: {...}}
 
     C->>S: tasks/get {taskId: "ci-002"}
     S->>C: CompletedTask {status: "completed", result: {...}}
@@ -272,7 +313,7 @@ sequenceDiagram
 
 **Unexpected stream termination.** If the event stream terminates before the client observes a terminal task status via `tasks/get`:
 
-1. The client **MAY** resubscribe using the last known cursor.
+1. The client **MAY** resubscribe using the last known cursor, or using the `initialCursor` from the most recent `tasks/get` response if it has no cursor of its own.
 2. The client **MUST** continue `tasks/get` polling regardless of stream state.
 3. If resubscription fails, the client proceeds without intermediate results. The task lifecycle is unaffected.
 
@@ -302,6 +343,8 @@ The alternative — a task-specific streaming mechanism — would duplicate subs
 
 **Separate discovery method.** A `tasks/getEventSource` method adds a round-trip during which the task may have already emitted events. Unless the event type supports cursor-based replay (optional per the Events primitive), those events are lost. Inlining on `CreateTaskResult` eliminates this gap.
 
+**Also returning it from `tasks/get`.** The `tasks/get` response reuses the existing polling path instead of adding a new method, so clients get the event source without an extra round-trip. It does not replace the inline declaration on `CreateTaskResult`, which is still the only way to subscribe before the task's first events are emitted. Instead, it covers clients that never processed `CreateTaskResult`: SEP-2663 recommends that clients persist task IDs and resume polling after a restart, and without this field those clients would have no way to recover the subscription. Because `initialCursor` is fixed at task creation, a client that discovers the event source late can still replay the full stream when the event type supports replay.
+
 ### Why `{ name, input }` Instead of a Pre-Created Subscription Handle?
 
 A pre-created subscription couples the server to a specific delivery mode and removes client control. A client may prefer poll over push (serverless environments cannot hold connections open), or may want to manage cursor advancement differently. Returning `{ name, input }` maps directly to the Events subscription interface: the client calls `events/stream` or `events/poll` with the provided values, choosing its preferred delivery mode and managing its own cursor state.
@@ -310,7 +353,7 @@ A pre-created subscription couples the server to a specific delivery mode and re
 
 This SEP introduces no backward incompatibilities:
 
-- `eventSource` is an optional field on `CreateTaskResult`. Existing implementations that omit it continue to work unchanged.
+- `eventSource` is an optional field on `Task`. Existing implementations that omit it continue to work unchanged.
 - Clients that do not support Events ignore `eventSource` and poll via `tasks/get`.
 - The task lifecycle (status transitions, `tasks/get`, `tasks/cancel`) is unaffected.
 - No new extension identifiers are introduced.
